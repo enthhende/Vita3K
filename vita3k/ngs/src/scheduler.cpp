@@ -16,6 +16,7 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include <ngs/scheduler.h>
+#include <ngs/state.h>
 #include <ngs/system.h>
 
 #include <kernel/state.h>
@@ -75,6 +76,8 @@ bool VoiceScheduler::play(const MemState &mem, Voice *voice) {
 }
 
 bool VoiceScheduler::pause(const MemState &mem, Voice *voice) {
+    if (voice->state == VOICE_STATE_UNLOADING)
+        return false;
     if (!voice->is_paused) {
         voice->is_paused = true;
 
@@ -88,6 +91,8 @@ bool VoiceScheduler::pause(const MemState &mem, Voice *voice) {
 }
 
 bool VoiceScheduler::resume(const MemState &mem, Voice *voice) {
+    if (voice->state == VOICE_STATE_UNLOADING)
+        return false;
     if (!voice->is_paused) {
         return false;
     }
@@ -122,19 +127,23 @@ bool VoiceScheduler::off(const MemState &mem, Voice *voice) {
     return true;
 }
 
-void VoiceScheduler::update(KernelState &kern, const MemState &mem, const SceUID thread_id) {
+void VoiceScheduler::update(State &ngs, KernelState &kern, MemState &mem, System *system, const SceUID thread_id) {
     std::unique_lock<std::recursive_mutex> scheduler_lock(mutex);
-    is_updating = true;
+    SystemUpdateScope update_scope{ ngs, system, thread_id };
 
     // make a copy of the queue, this way we have no issue if it is modified in a callback
     std::vector<ngs::Voice *> queue_copy = queue;
 
     // Do a first routine to clear inputs from previous update session
     for (ngs::Voice *voice : queue_copy) {
+        if (voice->state == VOICE_STATE_UNLOADING)
+            continue;
         voice->inputs.reset_inputs();
     }
 
     for (ngs::Voice *voice : queue_copy) {
+        if (voice->state == VOICE_STATE_UNLOADING)
+            continue;
         // Modify the state, in peace....
         std::unique_lock<std::mutex> voice_lock(*voice->voice_mutex);
         memset(voice->products, 0, sizeof(voice->products));
@@ -148,8 +157,12 @@ void VoiceScheduler::update(KernelState &kern, const MemState &mem, const SceUID
                     finished = true;
                     finished_module = voice->rack->modules[i]->module_id();
                 }
+                if (voice->state == VOICE_STATE_UNLOADING)
+                    break;
             }
         }
+        if (voice->state == VOICE_STATE_UNLOADING)
+            continue;
         if (finished) {
             voice->is_keyed_off = true;
             voice->transition(mem, VOICE_STATE_FINALIZING);
@@ -159,6 +172,8 @@ void VoiceScheduler::update(KernelState &kern, const MemState &mem, const SceUID
                 voice->invoke_callback(kern, mem, thread_id, voice->finished_callback, voice->finished_callback_user_data, finished_module);
                 scheduler_lock.lock();
                 voice_lock.lock();
+                if (voice->state == VOICE_STATE_UNLOADING)
+                    continue;
             }
             voice->is_keyed_off = false;
 
@@ -173,22 +188,37 @@ void VoiceScheduler::update(KernelState &kern, const MemState &mem, const SceUID
         voice->frame_count++;
     }
 
-    while (!operations_pending.empty()) {
-        OperationPending &op = operations_pending.front();
-
-        switch (op.type) {
-        case PendingType::ReleaseRack:
-            release_rack(*op.release_data.state, mem, op.system, op.release_data.rack);
-            // run callback (we know it is defined)
-            kern.get_thread(thread_id)->call_guest(op.release_data.callback, { Ptr<void>(op.release_data.rack, mem).address() });
-            break;
-        }
-
-        operations_pending.pop();
+    queue_copy.clear();
+    // Nested/concurrent updates may still hold their own snapshots. Only the
+    // last completed update can drain either form of release.
+    if (active_system_updates(ngs, system) != 1) {
+        update_scope.finish();
+        return;
     }
 
-    is_updating = false;
+    while (!operations_pending.empty()) {
+        const OperationPending op = operations_pending.front();
+        operations_pending.pop();
+
+        switch (op.type) {
+        case PendingType::ReleaseRack: {
+            const Address callback = op.release_data.callback;
+            const Address released_handle = release_rack(*op.release_data.state, mem, op.system, op.release_data.rack);
+            // run callback (we know it is defined)
+            kern.get_thread(thread_id)->call_guest(callback, { released_handle });
+            break;
+        }
+        }
+    }
+
+    update_scope.finish();
+    auto completions = collect_released_racks(ngs, mem, system, RackReleaseMode::SystemUpdateCompletions);
     condvar.notify_all();
+    scheduler_lock.unlock();
+    // Nothing below touches System/this. A completion callback may release
+    // its now-idle System; its data is independent of the freed Rack.
+    for (const auto &completion : completions)
+        invoke_rack_release_callback(kern, mem, thread_id, completion);
 }
 
 int32_t VoiceScheduler::get_position(Voice *v) {
@@ -241,6 +271,10 @@ Ptr<Patch> VoiceScheduler::patch(const MemState &mem, SceNgsPatchSetupInfo *info
     // First, check if these two voices are scheduled yet
     Voice *source = info->source.get(mem);
     Voice *dest = info->dest.get(mem);
+
+    if (!source || !dest || source->state == VOICE_STATE_UNLOADING || dest->state == VOICE_STATE_UNLOADING
+        || source->rack->system != dest->rack->system)
+        return {};
 
     Ptr<Patch> patch = source->patch(mem, info->source_output_index, info->source_output_subindex, info->dest_input_index, info->source, info->dest);
 

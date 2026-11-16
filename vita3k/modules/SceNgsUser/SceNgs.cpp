@@ -311,7 +311,14 @@ EXPORT(int, sceNgsRackGetRequiredMemorySize, ngs::System *system, SceNgsRackDesc
         || description->max_patches_per_input < 0 || description->patches_per_output < 0) {
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
     }
-    *size = ngs::Rack::get_required_memspace_size(emuenv.mem, description);
+    if (emuenv.ngs.private_rack_storage) {
+        ngs::RackParameterLayout layout;
+        if (!ngs::plan_rack_parameters(emuenv.mem, *description, layout))
+            return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
+        *size = layout.required_size;
+    } else {
+        *size = ngs::Rack::get_required_memspace_size(emuenv.mem, description);
+    }
     return 0;
 }
 
@@ -342,11 +349,12 @@ EXPORT(SceUInt32, sceNgsRackInit, ngs::System *system, SceNgsBufferInfo *info, c
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
     }
 
-    if (!ngs::init_rack(emuenv.ngs, emuenv.mem, system, info, description)) {
+    Ptr<ngs::Rack> handle;
+    if (!ngs::init_rack_storage(emuenv.ngs, emuenv.mem, system, *info, *description, handle)) {
         return RET_ERROR(SCE_NGS_ERROR);
     }
 
-    *rack = info->data.cast<ngs::Rack>();
+    *rack = handle;
     return SCE_NGS_OK;
 }
 
@@ -359,6 +367,20 @@ EXPORT(SceInt32, sceNgsRackRelease, ngs::Rack *rack, Ptr<void> callback) {
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
 
     std::unique_lock<std::recursive_mutex> lock(rack->system->voice_scheduler.mutex);
+    if (emuenv.ngs.private_rack_storage) {
+        ngs::System *system = rack->system;
+        if (!callback && ngs::updating_on_thread(emuenv.ngs, system, thread_id))
+            return RET_ERROR(SCE_NGS_ERROR);
+        if (!ngs::request_rack_release(emuenv.ngs, emuenv.mem, system, rack, callback.address()))
+            return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
+        // Async completion is delivered by the next update, even when idle.
+        // A synchronous caller on another thread waits for existing users;
+        // it cannot wait for its own callback/update to return.
+        if (!callback)
+            system->voice_scheduler.condvar.wait(lock, [&] { return !system->voice_scheduler.is_updating; });
+        ngs::collect_released_racks(emuenv.ngs, emuenv.mem, system, ngs::RackReleaseMode::SynchronousOnly);
+        return SCE_NGS_OK;
+    }
     if (!rack->system->voice_scheduler.is_updating) {
         ngs::release_rack(emuenv.ngs, emuenv.mem, rack->system, rack);
     } else if (!callback) {
@@ -367,7 +389,7 @@ EXPORT(SceInt32, sceNgsRackRelease, ngs::Rack *rack, Ptr<void> callback) {
         // but I don't think this is allowed (and if it is I don't know how to prevent this)
         LOG_WARN_ONCE("sceNgsRackRelease called in a synchronous way during a ngs update, contact devs if your game softlocks now.");
 
-        rack->system->voice_scheduler.condvar.wait(lock);
+        rack->system->voice_scheduler.condvar.wait(lock, [&] { return !rack->system->voice_scheduler.is_updating; });
         ngs::release_rack(emuenv.ngs, emuenv.mem, rack->system, rack);
     } else {
         // destroy rack asynchronously
@@ -430,14 +452,24 @@ EXPORT(SceInt32, sceNgsSystemRelease, ngs::System *system) {
 
     {
         std::unique_lock<std::recursive_mutex> lock(system->voice_scheduler.mutex);
+        if (emuenv.ngs.private_rack_storage && ngs::has_pending_release_callbacks(emuenv.ngs, system))
+            return RET_ERROR(SCE_NGS_ERROR);
         if (system->voice_scheduler.is_updating) {
+            if (ngs::updating_on_thread(emuenv.ngs, system, thread_id)) {
+                // The caller cannot wait for its own outstanding update.
+                // Preserve the live System instead of destroying it mid-call.
+                return RET_ERROR(SCE_NGS_ERROR);
+            }
             LOG_WARN_ONCE("sceNgsSystemRelease called during a ngs update, contact devs if your game softlocks now.");
 
-            system->voice_scheduler.condvar.wait(lock);
+            system->voice_scheduler.condvar.wait(lock, [&] { return !system->voice_scheduler.is_updating; });
         }
+        if (emuenv.ngs.private_rack_storage && ngs::has_pending_release_callbacks(emuenv.ngs, system))
+            return RET_ERROR(SCE_NGS_ERROR);
     }
 
     ngs::release_system(emuenv.ngs, emuenv.mem, system);
+    ngs::reclaim_rack_storage(emuenv.ngs, emuenv.mem, system);
 
     return SCE_NGS_OK;
 }
@@ -463,7 +495,7 @@ EXPORT(SceUInt32, sceNgsSystemUpdate, ngs::System *system) {
         return 0;
     }
 
-    system->voice_scheduler.update(emuenv.kernel, emuenv.mem, thread_id);
+    system->voice_scheduler.update(emuenv.ngs, emuenv.kernel, emuenv.mem, system, thread_id);
 
     return SCE_NGS_OK;
 }
@@ -814,7 +846,7 @@ EXPORT(SceInt32, sceNgsVoiceInit, ngs::Voice *voice, const SceNgsVoicePreset *pr
     if (!voice)
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
 
-    if (voice->state == ngs::VoiceState::VOICE_STATE_ACTIVE)
+    if (voice->state == ngs::VoiceState::VOICE_STATE_ACTIVE || voice->state == ngs::VoiceState::VOICE_STATE_UNLOADING)
         return RET_ERROR(SCE_NGS_ERROR_INVALID_STATE);
 
     std::lock_guard<std::mutex> guard(*voice->voice_mutex);
@@ -865,14 +897,30 @@ EXPORT(SceInt32, sceNgsVoiceKeyOff, ngs::Voice *voice) {
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
     }
 
+    ngs::System *system = voice->rack->system;
+    std::unique_lock<std::recursive_mutex> scheduler_lock(system->voice_scheduler.mutex);
+    if (voice->state == ngs::VOICE_STATE_UNLOADING)
+        return RET_ERROR(SCE_NGS_ERROR);
+    ngs::SystemUpdateScope callback_scope{ emuenv.ngs, system, thread_id };
     voice->is_keyed_off = true;
     voice->rack->system->voice_scheduler.off(emuenv.mem, voice);
 
     // call the finish callback, I got no idea what the module id should be in this case
-    voice->invoke_callback(emuenv.kernel, emuenv.mem, thread_id, voice->finished_callback, voice->finished_callback_user_data, 0);
+    const auto callback = voice->finished_callback;
+    const auto user_data = voice->finished_callback_user_data;
+    scheduler_lock.unlock();
+    voice->invoke_callback(emuenv.kernel, emuenv.mem, thread_id, callback, user_data, 0);
+    scheduler_lock.lock();
 
-    voice->is_keyed_off = false;
-    voice->rack->system->voice_scheduler.stop(emuenv.mem, voice);
+    if (voice->state != ngs::VOICE_STATE_UNLOADING) {
+        voice->is_keyed_off = false;
+        system->voice_scheduler.stop(emuenv.mem, voice);
+    }
+    callback_scope.finish();
+    // KeyOff is not an update-completion boundary. In particular, do not
+    // complete an async release requested by this callback or an earlier call.
+    ngs::collect_released_racks(emuenv.ngs, emuenv.mem, system, ngs::RackReleaseMode::SynchronousOnly);
+    system->voice_scheduler.condvar.notify_all();
     return SCE_NGS_OK;
 }
 

@@ -25,6 +25,8 @@ bool deliver_data(const MemState &mem, const std::vector<Voice *> &voice_queue, 
     if (!data_to_deliver.data) {
         return false;
     }
+    if (source->state == VOICE_STATE_UNLOADING)
+        return false;
 
     for (auto &patch_ptr : source->patches[output_port]) {
         Patch *patch = patch_ptr.get(mem);
@@ -33,7 +35,7 @@ bool deliver_data(const MemState &mem, const std::vector<Voice *> &voice_queue, 
             continue;
 
         Voice *dest = patch->dest.get(mem);
-        if (!dest || !std::ranges::contains(voice_queue, dest))
+        if (!dest || !std::ranges::contains(voice_queue, dest) || dest->state == VOICE_STATE_UNLOADING)
             continue;
 
         const std::lock_guard<std::mutex> guard(*dest->voice_mutex);

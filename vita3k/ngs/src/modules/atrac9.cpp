@@ -122,6 +122,8 @@ bool Atrac9Module::decode_more_data(KernelState &kern, const MemState &mem, cons
 
         scheduler_lock.lock();
         voice_lock.lock();
+        if (data.parent->state == VOICE_STATE_UNLOADING)
+            return false;
 
         // re-call this function
         return true;
@@ -278,6 +280,9 @@ bool Atrac9Module::decode_more_data(KernelState &kern, const MemState &mem, cons
         scheduler_lock.lock();
         voice_lock.lock();
 
+        if (data.parent->state == VOICE_STATE_UNLOADING)
+            return false;
+
         // flush or we'll get an error next time we want to decode
         runtime->decoder->flush();
     }
@@ -310,7 +315,10 @@ bool Atrac9Module::process(KernelState &kern, const MemState &mem, const SceUID 
     bool is_finished = false;
     // call decode more data until we either have an error or reached end of data
     while (static_cast<int32_t>(logical->decoded_pcm.available_frames()) < data.parent->rack->system->granularity) {
-        if (!decode_more_data(kern, mem, thread_id, data, params, state, logical, runtime, scheduler_lock, voice_lock)) {
+        const bool decoded = decode_more_data(kern, mem, thread_id, data, params, state, logical, runtime, scheduler_lock, voice_lock);
+        if (data.parent->state == VOICE_STATE_UNLOADING)
+            return false;
+        if (!decoded) {
             is_finished = true;
             break;
         }

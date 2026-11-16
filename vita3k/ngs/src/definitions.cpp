@@ -71,6 +71,15 @@ static uint32_t apply_definition_with_modules(uint32_t) {
     return result;
 }
 
+struct ParameterStride {
+    uint64_t bytes = 0;
+};
+
+template <typename... Args>
+static ParameterStride apply_definition_with_modules(ParameterStride) {
+    return { (uint64_t(0) + ... + ((uint64_t(Args::get_max_parameter_size()) + 3) & ~uint64_t(3))) };
+}
+
 template <typename Arg, typename Ret>
 static Ret apply_definition(BussType type, Arg &arg) {
     switch (type) {
@@ -194,6 +203,11 @@ void apply_voice_definition(VoiceDefinition *definition, std::vector<std::unique
 uint32_t get_voice_definition_size(VoiceDefinition *definition) {
     uint32_t temp;
     return apply_definition<uint32_t, uint32_t>(definition->type, temp);
+}
+
+uint64_t get_voice_definition_parameter_stride(VoiceDefinition *definition) {
+    ParameterStride stride;
+    return apply_definition<ParameterStride, ParameterStride>(definition->type, stride).bytes;
 }
 
 void voice_definition_init(State &ngs, MemState &mem) {

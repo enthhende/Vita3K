@@ -178,6 +178,8 @@ bool PlayerModule::process(KernelState &kern, const MemState &mem, const SceUID 
 
             scheduler_lock.lock();
             voice_lock.lock();
+            if (data.parent->state == VOICE_STATE_UNLOADING)
+                return false;
         }
 
         runtime->decoder->source_channels = params->channels;

@@ -79,9 +79,7 @@ struct PCMFrameQueue {
         read_offset_frames = 0;
     }
 
-    bool empty() const {
-        return available_frames() == 0;
-    }
+    bool empty() const { return available_frames() == 0; }
 
     uint32_t total_frames() const {
         return static_cast<uint32_t>(samples.size() / 2);
@@ -102,7 +100,8 @@ struct PCMFrameQueue {
             return;
         }
 
-        samples.erase(samples.begin(), samples.begin() + static_cast<std::ptrdiff_t>(read_offset_frames) * 2);
+        samples.erase(samples.begin(),
+            samples.begin() + static_cast<std::ptrdiff_t>(read_offset_frames) * 2);
         read_offset_frames = 0;
     }
 
@@ -131,7 +130,8 @@ struct PCMFrameQueue {
             return nullptr;
         }
 
-        return reinterpret_cast<uint8_t *>(samples.data() + static_cast<size_t>(read_offset_frames) * 2);
+        return reinterpret_cast<uint8_t *>(
+            samples.data() + static_cast<size_t>(read_offset_frames) * 2);
     }
 
     void ensure_available_frames(const uint32_t frames) {
@@ -157,8 +157,10 @@ struct ModuleData {
 
     std::vector<uint8_t> guest_state_data; ///< guest-visible voice state
     std::vector<uint8_t> scratch_data; ///< temp local data storage for module
-    std::unique_ptr<ModuleLogicalState> logical_state; ///< non-guest state needed to resume processing later
-    std::unique_ptr<ModuleRuntimeState> runtime_state; ///< host runtime objects rebuilt from logical state
+    std::unique_ptr<ModuleLogicalState>
+        logical_state; ///< non-guest state needed to resume processing later
+    std::unique_ptr<ModuleRuntimeState>
+        runtime_state; ///< host runtime objects rebuilt from logical state
 
     SceNgsBufferInfo info;
     std::vector<uint8_t> last_info;
@@ -209,7 +211,8 @@ struct ModuleData {
         return info.data.cast<T>().get(mem);
     }
 
-    void invoke_callback(KernelState &kern, const MemState &mem, const SceUID thread_id, const uint32_t reason1,
+    void invoke_callback(KernelState &kern, const MemState &mem,
+        const SceUID thread_id, const uint32_t reason1,
         const uint32_t reason2, Address reason_ptr);
 
     SceNgsBufferInfo *lock_params(const MemState &mem);
@@ -227,13 +230,22 @@ public:
     virtual ~Module() = default;
 
     virtual void set_default_preset(const MemState &mem, ModuleData &data) {}
-    virtual bool process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) = 0;
+    virtual bool process(KernelState &kern, const MemState &mem,
+        const SceUID thread_id, ModuleData &data,
+        std::unique_lock<std::recursive_mutex> &scheduler_lock,
+        std::unique_lock<std::mutex> &voice_lock)
+        = 0;
     virtual uint32_t module_id() const { return 0; }
     virtual uint32_t get_buffer_parameter_size() const = 0;
     virtual uint32_t get_guest_state_size() const { return 0; }
-    virtual std::unique_ptr<ModuleLogicalState> create_logical_state() const { return nullptr; }
-    virtual std::unique_ptr<ModuleRuntimeState> create_runtime_state() const { return nullptr; }
-    virtual void on_state_change(const MemState &mem, ModuleData &v, const VoiceState previous) {}
+    virtual std::unique_ptr<ModuleLogicalState> create_logical_state() const {
+        return nullptr;
+    }
+    virtual std::unique_ptr<ModuleRuntimeState> create_runtime_state() const {
+        return nullptr;
+    }
+    virtual void on_state_change(const MemState &mem, ModuleData &v,
+        const VoiceState previous) {}
     virtual void on_param_change(const MemState &mem, ModuleData &data) {}
     virtual void cleanup_voice_state(ModuleData &data) {}
 
@@ -303,16 +315,22 @@ struct Voice {
     ModuleData *module_storage(const uint32_t index);
 
     bool remove_patch(const MemState &mem, const Ptr<Patch> patch);
-    Ptr<Patch> patch(const MemState &mem, const int32_t index, int32_t subindex, int32_t dest_index, Ptr<Voice> source, Ptr<Voice> dest);
+    Ptr<Patch> patch(const MemState &mem, const int32_t index, int32_t subindex,
+        int32_t dest_index, Ptr<Voice> source, Ptr<Voice> dest);
 
     void transition(const MemState &mem, const VoiceState new_state);
     bool parse_params(const MemState &mem, const SceNgsModuleParamHeader *header);
     // Return the number of errors that happened
-    SceInt32 parse_params_block(const MemState &mem, const SceNgsModuleParamHeader *header, const SceUInt32 size);
+    SceInt32 parse_params_block(const MemState &mem,
+        const SceNgsModuleParamHeader *header,
+        const SceUInt32 size);
     bool set_preset(const MemState &mem, const SceNgsVoicePreset *preset);
 
-    void invoke_callback(KernelState &kernel, const MemState &mem, const SceUID thread_id, Ptr<void> callback, Ptr<void> user_data,
-        const uint32_t module_id, const uint32_t reason = 0, const uint32_t reason2 = 0, Address reason_ptr = 0);
+    void invoke_callback(KernelState &kernel, const MemState &mem,
+        const SceUID thread_id, Ptr<void> callback,
+        Ptr<void> user_data, const uint32_t module_id,
+        const uint32_t reason = 0, const uint32_t reason2 = 0,
+        Address reason_ptr = 0);
 };
 
 struct System;
@@ -328,9 +346,15 @@ struct Rack : public MempoolObject {
     std::vector<Ptr<Voice>> voices;
     std::vector<std::unique_ptr<Module>> modules;
 
-    explicit Rack(System *mama, const Ptr<void> memspace, const uint32_t memspace_size);
+    explicit Rack(System *mama, const Ptr<void> memspace,
+        const uint32_t memspace_size);
 
-    static uint32_t get_required_memspace_size(MemState &mem, SceNgsRackDescription *description);
+    static uint32_t
+    get_required_memspace_size(MemState &mem, SceNgsRackDescription *description);
+    static bool
+    get_required_memspace_size_checked(const MemState &mem,
+        const SceNgsRackDescription &description,
+        uint32_t &size);
 };
 
 struct System : public MempoolObject {
@@ -342,19 +366,48 @@ struct System : public MempoolObject {
     VoiceScheduler voice_scheduler;
 
     explicit System(const Ptr<void> memspace, const uint32_t memspace_size);
-    static uint32_t get_required_memspace_size(SceNgsSystemInitParams *parameters);
+    static uint32_t
+    get_required_memspace_size(SceNgsSystemInitParams *parameters);
 };
 
-bool deliver_data(const MemState &mem, const std::vector<Voice *> &voice_queue, Voice *source, const uint8_t output_port,
+bool deliver_data(const MemState &mem, const std::vector<Voice *> &voice_queue,
+    Voice *source, const uint8_t output_port,
     const VoiceProduct &data_to_deliver);
 
-bool init_system(State &ngs, const MemState &mem, SceNgsSystemInitParams *parameters, Ptr<void> memspace, const uint32_t memspace_size);
+bool init_system(State &ngs, const MemState &mem,
+    SceNgsSystemInitParams *parameters, Ptr<void> memspace,
+    const uint32_t memspace_size);
 void release_system(State &ngs, const MemState &mem, System *system);
-bool init_rack(State &ngs, const MemState &mem, System *system, SceNgsBufferInfo *init_info, const SceNgsRackDescription *description);
-void release_rack(State &ngs, const MemState &mem, System *system, Rack *rack);
+// Host-independent experimental caller layout; native pool sizing is separate.
+struct RackParameterLayout {
+    uint32_t required_size = 16;
+    uint32_t voice_stride = 0;
+};
+bool plan_rack_parameters(const MemState &mem,
+    const SceNgsRackDescription &description, RackParameterLayout &layout);
+bool init_rack(State &ngs, const MemState &mem, System *system,
+    SceNgsBufferInfo *init_info,
+    const SceNgsRackDescription *description,
+    const char **failure_stage = nullptr,
+    Ptr<void> parameter_memspace = {},
+    const RackParameterLayout *parameter_layout = nullptr);
+bool init_rack_storage(State &ngs, MemState &mem, System *system,
+    const SceNgsBufferInfo &init_info,
+    const SceNgsRackDescription &description,
+    Ptr<Rack> &handle);
+Address release_rack(State &ngs, MemState &mem, System *system, Rack *rack);
+void disconnect_rack(const MemState &mem, System *system, Rack *rack);
+Address destroy_released_rack(State &ngs, const MemState &mem, System *system,
+    Rack *rack);
+void invoke_rack_release_callback(
+    KernelState &kernel, const MemState &mem, SceUID thread_id,
+    const struct RackReleaseCompletion &completion);
 
 void voice_definition_init(State &ngs, MemState &mem);
-Ptr<VoiceDefinition> get_voice_definition(State &ngs, MemState &mem, ngs::BussType type);
-void apply_voice_definition(VoiceDefinition *definition, std::vector<std::unique_ptr<ngs::Module>> &mods);
+Ptr<VoiceDefinition> get_voice_definition(State &ngs, MemState &mem,
+    ngs::BussType type);
+void apply_voice_definition(VoiceDefinition *definition,
+    std::vector<std::unique_ptr<ngs::Module>> &mods);
 uint32_t get_voice_definition_size(VoiceDefinition *definition);
+uint64_t get_voice_definition_parameter_stride(VoiceDefinition *definition);
 } // namespace ngs
